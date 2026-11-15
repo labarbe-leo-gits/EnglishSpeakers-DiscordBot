@@ -2,7 +2,7 @@ import io
 import os
 import asyncio
 import secrets
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 from contextlib import asynccontextmanager
 
@@ -17,6 +17,12 @@ import uvicorn
 from dotenv import load_dotenv
 from playwright.async_api import async_playwright
 
+try:
+    from zoneinfo import ZoneInfo
+    PARIS = ZoneInfo("Europe/Paris")
+except Exception:  # tzdata missing on the host: fall back to a fixed UTC+1 offset
+    PARIS = timezone(timedelta(hours=1))
+
 load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
 API_KEY = os.getenv("API_KEY")
@@ -24,6 +30,18 @@ API_URL = os.getenv("API_URL")
 EMAIL = os.getenv("EMAIL")
 PASSWORD = os.getenv("PASSWORD")
 GUILD_ID = os.getenv("GUILD_ID")
+
+STUDENT_LOGIN_URL = "http://hainu.fr/englishspeakers/student/login.php"
+ADMIN_LOGIN_URL = "http://hainu.fr/englishspeakers/public/login.php"
+DOWNLOAD_URL = "https://hainu.fr/englishspeakers/public/download.php"
+LEADERBOARD_URL = "https://hainu.fr/englishspeakers/public/points.php"
+PRIVACY_URL = "https://hainu.fr/englishspeakers/legal/privacy.php"
+TOS_URL = "https://hainu.fr/englishspeakers/legal/tos.php"
+
+HISTORY_PAGE_SIZE = 8
+ATTENDANCE_PAGE_SIZE = 8
+LEADERBOARD_PAGE_SIZE = 10
+EVENTS_PAGE_SIZE = 5
 
 intents = discord.Intents.default()
 intents.message_content = True
@@ -91,7 +109,7 @@ class ChannelPayload(BaseModel):
     channel_id: str
     message: str
 
-# ---------- Helpers ----------
+# ---------- API helpers ----------
 
 async def resolve_user(target: str):
     user = None
@@ -195,6 +213,33 @@ async def auth_headers(force_refresh: bool = False) -> dict:
     headers["Authorization"] = f"Bearer {await get_token(force_refresh)}"
     return headers
 
+async def api_request(method: str, params: Optional[dict] = None, json_body: Optional[dict] = None) -> dict:
+    """Generic authenticated API call (token refresh on 401).
+    Returns the decoded JSON. On any HTTP error raises HTTPException whose
+    `detail` is the API's own message when it provided one."""
+    response = None
+    async with httpx.AsyncClient(follow_redirects=True, timeout=10) as client:
+        for attempt in range(2):
+            headers = await auth_headers(force_refresh=(attempt == 1))
+            response = await client.request(
+                method, API_URL, params=params, json=json_body, headers=headers
+            )
+            if response.status_code != 401:
+                break
+
+    try:
+        data = response.json()
+    except ValueError:
+        data = {}
+
+    if response.status_code >= 400:
+        message = data.get("message") if isinstance(data, dict) else None
+        raise HTTPException(
+            status_code=response.status_code,
+            detail=message or f"API error ({response.status_code}).",
+        )
+    return data if isinstance(data, dict) else {}
+
 async def fetch_speakers() -> list:
     response = None
     async with httpx.AsyncClient(follow_redirects=True, timeout=10) as client:
@@ -227,6 +272,15 @@ async def fetch_variable(client: httpx.AsyncClient, name: str):
     response.raise_for_status()
     variable = response.json().get("variable") or {}
     return variable.get("variable_value")
+
+async def get_max_points():
+    """Returns the max_points variable as a number, or None if unavailable."""
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as client:
+            return to_number(await fetch_variable(client, "max_points"), None)
+    except Exception as e:
+        print(f"[max_points] lookup failed: {e}")
+        return None
 
 async def fetch_admin_attendance(admin_id: str) -> list:
     """Fetches the attendance records for an admin account by ID.
@@ -331,7 +385,7 @@ async def change_speaker_password(old_password: str, new_password: str, speaker_
 
     # If we reach here, the password change was successful, return True
     return True
-        
+
 
 def format_date(value) -> str:
     """Converts YYYY-MM-DD to DD/MM/YYYY. Never raises."""
@@ -491,6 +545,370 @@ async def find_admin_by_discord(author) -> Optional[dict]:
 
     return None
 
+# ---------- Formatting helpers ----------
+
+def truncate(text, limit: int) -> str:
+    text = str(text or "")
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+def parse_api_datetime(value) -> Optional[datetime]:
+    """Parses 'YYYY-MM-DD[ HH:MM[:SS]]' coming from the API (Paris time). None if invalid."""
+    if not isinstance(value, str) or not value:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(value, fmt).replace(tzinfo=PARIS)
+        except ValueError:
+            continue
+    return None
+
+def discord_ts(dt: datetime, style: str = "f") -> str:
+    return f"<t:{int(dt.timestamp())}:{style}>"
+
+def progress_bar(percent: int, size: int = 12) -> str:
+    filled = max(0, min(size, round(size * percent / 100)))
+    return "█" * filled + "░" * (size - filled)
+
+def speaker_id_of(speaker: dict) -> str:
+    return str(speaker.get("id") or speaker.get("member_id"))
+
+def display_name_of(record: dict, user) -> str:
+    return (
+        record.get("full_name")
+        or " ".join(filter(None, [record.get("first_name"), record.get("last_name")]))
+        or record.get("username")
+        or user.display_name
+    )
+
+def describe_error(exc: Exception) -> str:
+    if isinstance(exc, HTTPException):
+        return str(exc.detail)
+    if isinstance(exc, httpx.HTTPError):
+        return "The server could not be reached. Please try again later."
+    print(f"[error] {exc!r}")
+    return "Unexpected error. Please try again later."
+
+# ---------- Embed helpers ----------
+
+def base_embed(
+    title: str,
+    description: Optional[str] = None,
+    user=None,
+    color: Optional[discord.Color] = None,
+) -> discord.Embed:
+    """Common look for every embed: author line, timestamp and footer."""
+    embed = discord.Embed(
+        title=title,
+        description=description,
+        color=color or discord.Color.blue(),
+        timestamp=datetime.now(timezone.utc),
+    )
+    if user is not None:
+        embed.set_author(name=user.display_name, icon_url=user.display_avatar.url)
+    embed.set_footer(text="English Speakers Association")
+    return embed
+
+def error_embed(message: str, title: str = "Something went wrong") -> discord.Embed:
+    return discord.Embed(title=title, description=message, color=discord.Color.red())
+
+def success_embed(message: str, title: str) -> discord.Embed:
+    return discord.Embed(title=title, description=message, color=discord.Color.green())
+
+async def fail(ctx: commands.Context, message: str, title: str = "Something went wrong"):
+    await ctx.send(embed=error_embed(message, title), ephemeral=True)
+
+async def reply(ctx: commands.Context, embed: discord.Embed, view=None, ephemeral: bool = True):
+    kwargs = {"embed": embed, "ephemeral": ephemeral}
+    if view is not None:
+        kwargs["view"] = view
+    message = await ctx.send(**kwargs)
+    if isinstance(view, OwnedView):
+        view.sent_message = message
+    return message
+
+# ---------- Views (buttons) ----------
+
+class OwnedView(discord.ui.View):
+    """A view only the person who ran the command can use. Buttons are disabled on timeout."""
+
+    def __init__(self, owner_id: int, timeout: float = 180):
+        super().__init__(timeout=timeout)
+        self.owner_id = owner_id
+        self.sent_message = None
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(
+                embed=error_embed("These buttons belong to someone else. Run the command yourself.", "Not your menu"),
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    async def on_timeout(self):
+        for child in self.children:
+            if isinstance(child, discord.ui.Button) and child.url:
+                continue  # link buttons stay clickable
+            child.disabled = True
+        if self.sent_message is not None:
+            try:
+                await self.sent_message.edit(view=self)
+            except Exception:
+                pass
+
+def link_view(*links) -> discord.ui.View:
+    """A view made only of link buttons: (label, url) pairs."""
+    view = discord.ui.View(timeout=900)
+    for label, url in links:
+        view.add_item(discord.ui.Button(label=label, url=url))
+    return view
+
+class PagedView(OwnedView):
+    """Previous / Next buttons. `loader(page)` is an async function returning (embed, total_pages)."""
+
+    def __init__(self, owner_id: int, loader, total_pages: int, links=()):
+        super().__init__(owner_id)
+        self.loader = loader
+        self.page = 1
+        self.total_pages = max(1, total_pages)
+        if self.total_pages <= 1:
+            for item in (self.prev_button, self.indicator, self.next_button):
+                self.remove_item(item)
+        for label, url in links:
+            self.add_item(discord.ui.Button(label=label, url=url))
+        self._sync()
+
+    def _sync(self):
+        self.prev_button.disabled = self.page <= 1
+        self.next_button.disabled = self.page >= self.total_pages
+        self.indicator.label = f"{self.page} / {self.total_pages}"
+
+    async def _go(self, interaction: discord.Interaction, page: int):
+        await interaction.response.defer()
+        try:
+            embed, total_pages = await self.loader(page)
+        except Exception as e:
+            await interaction.followup.send(embed=error_embed(describe_error(e)), ephemeral=True)
+            return
+        self.page = page
+        self.total_pages = max(1, total_pages)
+        self._sync()
+        await interaction.edit_original_response(embed=embed, view=self)
+
+    @discord.ui.button(label="Previous", style=discord.ButtonStyle.secondary, row=0)
+    async def prev_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._go(interaction, self.page - 1)
+
+    @discord.ui.button(label="1 / 1", style=discord.ButtonStyle.secondary, disabled=True, row=0)
+    async def indicator(self, interaction: discord.Interaction, button: discord.ui.Button):
+        pass
+
+    @discord.ui.button(label="Next", style=discord.ButtonStyle.secondary, row=0)
+    async def next_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._go(interaction, self.page + 1)
+
+def make_paged_view(owner_id: int, loader, total_pages: int, links=()):
+    if total_pages <= 1 and not links:
+        return None
+    return PagedView(owner_id, loader, total_pages, links)
+
+class RefreshView(OwnedView):
+    """A Refresh button. `loader()` is an async function returning an embed."""
+
+    def __init__(self, owner_id: int, loader, links=()):
+        super().__init__(owner_id)
+        self.loader = loader
+        for label, url in links:
+            self.add_item(discord.ui.Button(label=label, url=url))
+
+    @discord.ui.button(label="Refresh", style=discord.ButtonStyle.secondary)
+    async def refresh_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer()
+        try:
+            embed = await self.loader()
+        except Exception as e:
+            await interaction.followup.send(embed=error_embed(describe_error(e)), ephemeral=True)
+            return
+        await interaction.edit_original_response(embed=embed, view=self)
+
+async def send_refreshable(ctx: commands.Context, loader, links=()):
+    try:
+        embed = await loader()
+    except Exception as e:
+        await fail(ctx, describe_error(e))
+        return
+    await reply(ctx, embed, RefreshView(ctx.author.id, loader, links))
+
+async def open_paged(interaction: discord.Interaction, loader):
+    """Button action: opens a paged embed as a new private message."""
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        embed, total_pages = await loader(1)
+    except Exception as e:
+        await interaction.followup.send(embed=error_embed(describe_error(e)), ephemeral=True)
+        return
+    view = make_paged_view(interaction.user.id, loader, total_pages)
+    kwargs = {"embed": embed, "ephemeral": True, "wait": True}
+    if view is not None:
+        kwargs["view"] = view
+    message = await interaction.followup.send(**kwargs)
+    if view is not None:
+        view.sent_message = message
+
+# ---------- Account building blocks ----------
+
+async def resolve_account(user):
+    """Returns ('Speaker' | 'Admin', record) or None when nothing is linked.
+    Raises if the speakers list cannot be fetched."""
+    speakers = await fetch_speakers()
+    speaker = find_speaker_by_discord(speakers, user)
+    if speaker:
+        return "Speaker", speaker
+    try:
+        admin = await find_admin_by_discord(user)
+    except Exception as e:
+        print(f"[account] admin lookup failed: {e}")
+        admin = None
+    if admin:
+        return "Admin", admin
+    return None
+
+async def points_summary(account_type: str, record: dict):
+    """Returns (points shown, cap). Admins get 3 extra points and a cap raised by 3.
+    Either value is None when unavailable."""
+    max_points = await get_max_points()
+    if max_points is None:
+        max_points = 9
+    is_admin = account_type == "Admin"
+    points_number = to_number(record.get("points"), None)
+    if points_number is None:
+        return None, None
+    cap = max_points + 3 if is_admin else max_points
+    if is_admin:
+        points_number += 3
+    return min(points_number, cap), cap
+
+def history_loader(user, speaker: dict):
+    async def load(page: int):
+        data = await api_request(
+            "GET",
+            {
+                "resource": "speakers",
+                "id": speaker_id_of(speaker),
+                "action": "points",
+                "page": page,
+                "limit": HISTORY_PAGE_SIZE,
+            },
+        )
+        lines = []
+        for entry in data.get("history", []):
+            change = to_number(entry.get("points_change"), 0)
+            sign = "+" if change > 0 else ""
+            created = parse_api_datetime(entry.get("created_at"))
+            when = discord_ts(created, "d") if created else "unknown date"
+            lines.append(
+                f"**{sign}{change}**  {truncate(entry.get('reason') or 'No reason given', 100)}  -  {when}"
+            )
+
+        pagination = data.get("pagination") or {}
+        total_pages = int(to_number(pagination.get("total_pages"), 1) or 1)
+        embed = base_embed("Points History", "\n".join(lines) or "No point changes yet.", user=user)
+        embed.add_field(name="Current points", value=str(speaker.get("points", 0)), inline=True)
+        embed.add_field(name="Entries", value=str(pagination.get("total", len(lines))), inline=True)
+        return embed, total_pages
+    return load
+
+def attendance_loader(user, speaker_id: str):
+    async def load(page: int):
+        data = await api_request(
+            "GET",
+            {"resource": "speakers", "id": speaker_id, "page": page, "limit": ATTENDANCE_PAGE_SIZE},
+        )
+        speaker = data.get("speaker") or {}
+        records = speaker.get("attendance") or []
+        pagination = data.get("pagination") or {}
+        total_pages = int(to_number(pagination.get("total_pages"), 1) or 1)
+
+        embed = base_embed(f"Attendance - {display_name_of(speaker, user)}", user=user)
+        embed.add_field(name="Class", value=speaker.get("class") or "N/A", inline=True)
+        embed.add_field(name="Points", value=str(speaker.get("points", 0)), inline=True)
+        embed.add_field(name="Sessions attended", value=str(pagination.get("total", len(records))), inline=True)
+        embed.add_field(name="Sessions", value=build_attendance_value(records), inline=False)
+        return embed, total_pages
+    return load
+
+async def build_points_embed(user, account_type: str, record: dict) -> discord.Embed:
+    shown, cap = await points_summary(account_type, record)
+    embed = base_embed("Points Balance", user=user)
+    if shown is None:
+        embed.description = "Points are not available right now."
+    else:
+        percent = min(100, int(shown / cap * 100)) if cap else 0
+        embed.description = f"`{progress_bar(percent)}`\n**{shown} / {cap}** points"
+    embed.add_field(name="Name", value=display_name_of(record, user), inline=True)
+    embed.add_field(name="Class", value=record.get("class") or "N/A", inline=True)
+    embed.add_field(name="Account", value=account_type, inline=True)
+    return embed
+
+async def build_me_embed(user, account_type: str, record: dict) -> discord.Embed:
+    full_name = display_name_of(record, user)
+    shown, cap = await points_summary(account_type, record)
+    display_points = "N/A" if shown is None else f"{shown} / {cap}"
+
+    embed = base_embed(f"Account - {full_name}", user=user)
+    embed.set_thumbnail(url=user.display_avatar.url)
+    embed.add_field(name="Account type", value=account_type, inline=True)
+    embed.add_field(name="Member ID", value=str(record.get("id") or record.get("member_id")), inline=True)
+    embed.add_field(name="Class", value=record.get("class") or "N/A", inline=True)
+    embed.add_field(name="First name", value=record.get("first_name") or "N/A", inline=True)
+    embed.add_field(name="Last name", value=record.get("last_name") or "N/A", inline=True)
+    embed.add_field(name="Unique name", value=record.get("unique_name") or record.get("username") or "N/A", inline=True)
+    embed.add_field(name="Points", value=display_points, inline=True)
+    embed.add_field(name="Discord username", value=record.get("discord_username") or "Not linked", inline=True)
+    return embed
+
+class AccountView(OwnedView):
+    """Buttons shown under /me and /points."""
+
+    def __init__(self, user, account_type: str, record: dict):
+        super().__init__(user.id)
+        self.user = user
+        self.record = record
+        if account_type != "Speaker":
+            self.remove_item(self.history_button)
+            self.remove_item(self.attendance_button)
+        portal_label, portal_url = (
+            ("Student portal", STUDENT_LOGIN_URL) if account_type == "Speaker" else ("Admin portal", ADMIN_LOGIN_URL)
+        )
+        self.add_item(discord.ui.Button(label=portal_label, url=portal_url))
+
+    @discord.ui.button(label="Points history", style=discord.ButtonStyle.primary)
+    async def history_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await open_paged(interaction, history_loader(self.user, self.record))
+
+    @discord.ui.button(label="Attendance", style=discord.ButtonStyle.secondary)
+    async def attendance_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await open_paged(interaction, attendance_loader(self.user, speaker_id_of(self.record)))
+
+async def send_account_followup(interaction: discord.Interaction, builder):
+    """Button action: shows an account embed (me / points) as a new private message."""
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        account = await resolve_account(interaction.user)
+        if not account:
+            await interaction.followup.send(
+                embed=error_embed("No account is linked to your Discord username.", "Account not linked"),
+                ephemeral=True,
+            )
+            return
+        account_type, record = account
+        embed = await builder(interaction.user, account_type, record)
+    except Exception as e:
+        await interaction.followup.send(embed=error_embed(describe_error(e)), ephemeral=True)
+        return
+    view = AccountView(interaction.user, account_type, record)
+    view.sent_message = await interaction.followup.send(embed=embed, view=view, ephemeral=True, wait=True)
+
 # ---------- Modals ----------
 
 class PDFAuthModal(discord.ui.Modal, title="Export Member PDF"):
@@ -513,7 +931,7 @@ class PDFAuthModal(discord.ui.Modal, title="Export Member PDF"):
     async def on_submit(self, interaction: discord.Interaction):
         # Loading message (ephemeral), replaced by the PDF afterwards
         await interaction.response.send_message(
-            "⏳ Generating your PDF report, please wait...",
+            "Generating your PDF report, please wait...",
             ephemeral=True
         )
 
@@ -560,7 +978,7 @@ class AdminPDFAuthModal(discord.ui.Modal, title="Export Admin PDF"):
     async def on_submit(self, interaction: discord.Interaction):
         # Loading message (ephemeral), replaced by the PDF afterwards
         await interaction.response.send_message(
-            "⏳ Generating your PDF report, please wait...",
+            "Generating your PDF report, please wait...",
             ephemeral=True
         )
 
@@ -614,21 +1032,21 @@ class ChangePasswordModal(discord.ui.Modal, title="Change Account Password"):
             )
             if success:
                 await interaction.response.send_message(
-                    "Your password has been changed successfully.",
+                    embed=success_embed("Your password has been changed successfully.", "Password updated"),
                     ephemeral=True
                 )
             else:
                 await interaction.response.send_message(
-                    "Failed to change password. Please check your credentials and try again.",
+                    embed=error_embed("Failed to change password. Please check your credentials and try again."),
                     ephemeral=True
                 )
         except HTTPException as e:
             await interaction.response.send_message(
-                f"Error: {e.detail}",
+                embed=error_embed(str(e.detail)),
                 ephemeral=True
             )
 
-# ---------- Bot Commands ----------
+# ---------- Bot Commands: account ----------
 
 @bot.hybrid_command(
     name="points",
@@ -639,74 +1057,122 @@ async def points(ctx: commands.Context):
     await ctx.defer(ephemeral=True)
 
     try:
-        speakers = await fetch_speakers()
-    except HTTPException as e:
-        await ctx.send(f"Error fetching data: {e.detail}", ephemeral=True)
+        account = await resolve_account(ctx.author)
+        if not account:
+            await fail(ctx, "No account is linked to your Discord username.", "Account not linked")
+            return
+        account_type, record = account
+        embed = await build_points_embed(ctx.author, account_type, record)
+    except Exception as e:
+        await fail(ctx, describe_error(e))
         return
 
-    matched_speaker = find_speaker_by_discord(speakers, ctx.author)
+    await reply(ctx, embed, AccountView(ctx.author, account_type, record))
 
-    if not matched_speaker:
-        # Try checking for an admin account linked to this Discord user
+@bot.hybrid_command(name="me", description="Get all available information about your English Speakers account.")
+async def me(ctx: commands.Context):
+    await ctx.defer(ephemeral=True)
+
+    try:
+        account = await resolve_account(ctx.author)
+        if not account:
+            await fail(ctx, "No account is linked to your Discord username.", "Account not linked")
+            return
+        account_type, record = account
+        embed = await build_me_embed(ctx.author, account_type, record)
+    except Exception as e:
+        await fail(ctx, describe_error(e))
+        return
+
+    await reply(ctx, embed, AccountView(ctx.author, account_type, record))
+
+@bot.hybrid_command(name="history", description="See your point changes and the reason for each.")
+async def history(ctx: commands.Context):
+    await ctx.defer(ephemeral=True)
+
+    try:
+        account = await resolve_account(ctx.author)
+    except Exception as e:
+        await fail(ctx, describe_error(e))
+        return
+
+    if not account or account[0] != "Speaker":
+        await fail(ctx, "This command is for speakers: no speaker account is linked to your Discord username.", "Account not linked")
+        return
+
+    loader = history_loader(ctx.author, account[1])
+    try:
+        embed, total_pages = await loader(1)
+    except Exception as e:
+        await fail(ctx, describe_error(e))
+        return
+
+    await reply(ctx, embed, make_paged_view(ctx.author.id, loader, total_pages))
+
+@bot.hybrid_command(name="attendance", description="Check your attendance record.")
+async def attendance(ctx: commands.Context):
+    # The ephemeral defer already shows the "thinking" state, no extra message needed.
+    await ctx.defer(ephemeral=True)
+
+    try:
+        account = await resolve_account(ctx.author)
+    except Exception as e:
+        await fail(ctx, describe_error(e))
+        return
+
+    if not account:
+        await fail(ctx, "No account is linked to your Discord username.", "Account not linked")
+        return
+
+    account_type, record = account
+
+    # ----- Admin path -----
+    if account_type == "Admin":
         try:
-            admin = await find_admin_by_discord(ctx.author)
+            attendance_list = await fetch_admin_attendance(str(record.get("id")))
         except Exception as e:
-            print(f"[points] admin lookup failed: {e}")
-            admin = None
+            print(f"[attendance] admin attendance failed: {e}")
+            await fail(ctx, "Unable to retrieve admin attendance at this time. Please try again later.")
+            return
 
-        if admin:
-            points_value = admin.get("points", "N/A")
-            points_value = to_number(points_value, "N/A")
-            points_value = points_value + 3
+        if not attendance_list:
+            await fail(ctx, "No attendance record found for this admin account.", "Nothing to show")
+            return
 
-            # Check the maximum points variable from the API
-            try:
-                async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as client:
-                    max_points_value = await fetch_variable(client, "max_points")
-                    max_points_value = to_number(max_points_value, "N/A")
-            except Exception as e:
-                print(f"[points] failed to fetch max_points variable: {e}")
-                max_points_value = "N/A"
+        total = len(attendance_list)
+        shown = sorted(attendance_list, key=lambda x: x.get("session_date", ""), reverse=True)[:5]
 
-            max_points_value = max_points_value + 3
+        embed = base_embed(f"Attendance - {display_name_of(record, ctx.author)}", user=ctx.author)
+        if total > 5:
+            embed.description = f"Showing the 5 most recent records out of {total}."
+        embed.add_field(name=f"Attendance ({len(shown)})", value=build_attendance_value(shown), inline=False)
 
-            points_value = min(points_value, max_points_value)
-
-            embed = discord.Embed(title="Your Points Balance", color=discord.Color.blue())
-            embed.add_field(name="First Name", value=admin.get("first_name") or "N/A", inline=True)
-            embed.add_field(name="Last Name", value=admin.get("last_name") or "N/A", inline=True)
-            embed.add_field(name="Class", value=admin.get("class") or "N/A", inline=True)
-            embed.add_field(name="Points", value=f"{points_value} / {max_points_value}", inline=False)
-            embed.add_field(
-                name="Login to the website",
-                value="[Click here to log in](http://hainu.fr/englishspeakers/public/login.php) to view attendance and achievements! (Alternatively, you can use the `/attendance` command.)",
-                inline=False,
-            )
-            await ctx.send(embed=embed, ephemeral=True)
-        
+        links = [("Admin portal", ADMIN_LOGIN_URL)] if total > 5 else ()
+        view = link_view(*links) if links else None
+        await reply(ctx, embed, view)
         return
 
-    points_value = matched_speaker.get("points", "N/A")
+    # ----- Speaker path -----
+    if not (record.get("id") or record.get("member_id")):
+        await fail(ctx, "Invalid speaker account data (missing ID).")
+        return
 
-    embed = discord.Embed(title="Your Points Balance", color=discord.Color.blue())
-    embed.add_field(name="First Name", value=matched_speaker.get("first_name") or "N/A", inline=True)
-    embed.add_field(name="Last Name", value=matched_speaker.get("last_name") or "N/A", inline=True)
-    embed.add_field(name="Class", value=matched_speaker.get("class") or "N/A", inline=True)
-    embed.add_field(name="Points", value=str(points_value), inline=False)
-    embed.add_field(
-        name="Login to the website",
-        value="[Click here to log in](http://hainu.fr/englishspeakers/student/login.php) to view attendance and achievements! (Alternatively, you can use the `/attendance` command.)",
-        inline=False,
-    )
+    loader = attendance_loader(ctx.author, speaker_id_of(record))
+    try:
+        embed, total_pages = await loader(1)
+    except Exception as e:
+        await fail(ctx, describe_error(e))
+        return
 
-    await ctx.send(embed=embed, ephemeral=True)
+    view = make_paged_view(ctx.author.id, loader, total_pages, links=[("Student portal", STUDENT_LOGIN_URL)])
+    await reply(ctx, embed, view)
 
 @bot.tree.command(name="change_password", description="Change your English Speakers account password.")
 async def change_password(interaction: discord.Interaction):
     try:
         speakers = await fetch_speakers()
     except Exception as e:
-        await interaction.response.send_message(f"Error fetching speaker records: {e}", ephemeral=True)
+        await interaction.response.send_message(embed=error_embed(describe_error(e)), ephemeral=True)
         return
 
     matched_speaker = find_speaker_by_discord(speakers, interaction.user)
@@ -722,64 +1188,18 @@ async def change_password(interaction: discord.Interaction):
             msg = "Admin accounts cannot change their password through this bot. Please use the website to manage your admin account."
         else:
             msg = "No account is linked to your Discord username. Please ensure your Discord username is linked to your English Speakers account."
-        await interaction.response.send_message(msg, ephemeral=True)
+        await interaction.response.send_message(embed=error_embed(msg, "Cannot change password"), ephemeral=True)
         return
 
     speaker_id = str(matched_speaker.get("id") or matched_speaker.get("member_id"))
     await interaction.response.send_modal(ChangePasswordModal(member_id=speaker_id))
-
-
-@bot.hybrid_command(name="info", description="Get helpful links and portal resources.")
-async def info(ctx: commands.Context):
-    links = [
-        ("App Download", "https://hainu.fr/englishspeakers/public/download.php"),
-        ("About Us", "https://hainu.fr/englishspeakers/public/about.php"),
-        ("Events / Blog", "https://hainu.fr/englishspeakers/public/blog.php"),
-        ("Points Leaderboard", "https://hainu.fr/englishspeakers/public/points.php"),
-        ("Contact", "https://hainu.fr/englishspeakers/public/contact.php"),
-        ("Student Login", "https://hainu.fr/englishspeakers/student/login.php"),
-        ("MyGES (School Portal)", "https://myges.fr"),
-        ("Discord Community", "https://discord.gg/7MWxC8azvM"),
-        ("Term of Service", "https://hainu.fr/englishspeakers/legal/tos.php"),
-        ("Privacy Policy", "https://hainu.fr/englishspeakers/legal/privacy.php")
-    ]
-
-    linear_text = "\n".join([f"**{title}** : {url}" for title, url in links])
-
-    embed = discord.Embed(
-        title="Useful Links & Resources",
-        description=linear_text,
-        color=discord.Color.blue()
-    )
-
-    await ctx.send(embed=embed)
-
-@bot.hybrid_command(name="help", description="Display all available bot commands.")
-async def help_command(ctx: commands.Context):
-    embed = discord.Embed(
-        title="Bot Help & Commands",
-        description="Here is a list of all available commands:",
-        color=discord.Color.blue()
-    )
-
-    embed.add_field(name="`/points`", value="Check your points balance linked to your Discord username.", inline=False)
-    embed.add_field(name="`/info`", value="View all official web pages, student portals, and community links.", inline=False)
-    embed.add_field(name="`/pdf`", value="Generates and exports your member report as a PDF document.", inline=False)
-    embed.add_field(name="`/details`", value="Get details about maximum points and points per session.", inline=False)
-    embed.add_field(name="`/attendance`", value="Check your attendance linked to your Discord username.", inline=False)
-    embed.add_field(name="`/events`", value="Display the upcoming events from the website's event calendar.", inline=False)
-    embed.add_field(name="`/me`", value="Get all available information about your English Speakers account.", inline=False)
-    embed.add_field(name="`/rgpd`", value="Get information about your data privacy and rights under GDPR.", inline=False)
-    embed.add_field(name="`/help`", value="Display this help message with command info.", inline=False)
-
-    await ctx.send(embed=embed)
 
 @bot.tree.command(name="pdf", description="Prompt for credentials and export your member PDF.")
 async def pdf_command(interaction: discord.Interaction):
     try:
         speakers = await fetch_speakers()
     except Exception as e:
-        await interaction.response.send_message(f"Error fetching speaker records: {e}", ephemeral=True)
+        await interaction.response.send_message(embed=error_embed(describe_error(e)), ephemeral=True)
         return
 
     matched_speaker = find_speaker_by_discord(speakers, interaction.user)
@@ -806,291 +1226,402 @@ async def pdf_command(interaction: discord.Interaction):
         return
 
     await interaction.response.send_message(
-        "No account is linked to your Discord account.",
+        embed=error_embed("No account is linked to your Discord account.", "Account not linked"),
         ephemeral=True
     )
 
-@bot.hybrid_command(name="attendance", description="Check your attendance record.")
-async def attendance(ctx: commands.Context):
-    # The ephemeral defer already shows the "thinking" state, no extra message needed.
+# ---------- Bot Commands: goals, calendar, sessions, events, open ----------
+
+GOAL_STATUS_LABELS = {"active": "Active", "completed": "Completed", "archived": "Archived"}
+
+def goal_field(goal: dict) -> tuple:
+    """Returns (field name, field value) for a goal."""
+    current = to_number(goal.get("current_value"), 0)
+    target = to_number(goal.get("target_value"), 1) or 1
+    percent = max(0, min(100, int(current / target * 100)))
+    status = GOAL_STATUS_LABELS.get(goal.get("status"), "Active")
+    value = f"`{progress_bar(percent)}` **{percent}%**\n{current} / {target}  |  {status}"
+    if goal.get("deadline"):
+        value += f"  |  Due {format_date(goal['deadline'])}"
+    return truncate(goal.get("title") or "Untitled goal", 250), value
+
+def goals_loader(user, speaker: dict):
+    async def load():
+        data = await api_request("GET", {"resource": "goals", "speaker_id": speaker_id_of(speaker)})
+        goal_list = data.get("goals", [])
+        embed = base_embed("Goals", user=user)
+        if not goal_list:
+            embed.description = "You have no goals yet. Goals are created and edited on the student portal."
+            return embed
+
+        counts = {"active": 0, "completed": 0, "archived": 0}
+        for goal in goal_list:
+            counts[goal.get("status") if goal.get("status") in counts else "active"] += 1
+        summary = f"{counts['active']} active  |  {counts['completed']} completed  |  {counts['archived']} archived"
+        if len(goal_list) > 12:
+            summary += f"\nShowing 12 of {len(goal_list)} goals."
+        embed.description = summary
+
+        for goal in goal_list[:12]:
+            name, value = goal_field(goal)
+            embed.add_field(name=name, value=value, inline=False)
+        return embed
+    return load
+
+@bot.hybrid_command(name="goals", description="See your personal goals and their progress.")
+async def goals(ctx: commands.Context):
     await ctx.defer(ephemeral=True)
 
     try:
-        speakers = await fetch_speakers()
-    except Exception:
-        await ctx.send(
-            "Unable to retrieve speaker records at this time. Please try again later.",
-            ephemeral=True,
-        )
+        account = await resolve_account(ctx.author)
+    except Exception as e:
+        await fail(ctx, describe_error(e))
+        return
+    if not account or account[0] != "Speaker":
+        await fail(ctx, "This command is for speakers: no speaker account is linked to your Discord username.", "Account not linked")
         return
 
-    matched_speaker = find_speaker_by_discord(speakers, ctx.author)
+    await send_refreshable(
+        ctx,
+        goals_loader(ctx.author, account[1]),
+        links=[("Manage goals", STUDENT_LOGIN_URL)],
+    )
 
-    # ----- Admin path -----
-    if not matched_speaker:
-        try:
-            admin = await find_admin_by_discord(ctx.author)
-        except Exception as e:
-            print(f"[attendance] admin lookup failed: {e}")
-            admin = None
+async def build_calendar_embed(user, speaker: dict, days: int) -> discord.Embed:
+    now = datetime.now(PARIS)
+    data = await api_request(
+        "GET",
+        {
+            "resource": "calendar",
+            "speaker_id": speaker_id_of(speaker),
+            "from": now.strftime("%Y-%m-%d %H:%M:%S"),
+            "to": (now + timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S"),
+        },
+    )
+    items = data.get("events", [])
+    embed = base_embed(f"Calendar - next {days} days", user=user)
+    if not items:
+        embed.description = "Nothing planned in this period."
+        return embed
 
-        if not admin:
-            await ctx.send("No account is linked to your Discord username.", ephemeral=True)
-            return
+    if len(items) > 12:
+        embed.description = f"Showing 12 of {len(items)} events."
+    for item in items[:12]:
+        start = parse_api_datetime(item.get("start_at"))
+        end = parse_api_datetime(item.get("end_at"))
+        when = f"{discord_ts(start, 'f')} to {discord_ts(end, 't')}" if start and end else "Date unavailable"
+        value = f"`{item.get('category') or 'other'}`  |  {when}"
+        if item.get("description"):
+            value += f"\n{truncate(item['description'], 150)}"
+        embed.add_field(name=truncate(item.get("title") or "Untitled", 250), value=value, inline=False)
+    return embed
 
-        try:
-            attendance_list = await fetch_admin_attendance(str(admin.get("id")))
-        except Exception as e:
-            print(f"[attendance] admin attendance failed: {e}")
-            await ctx.send(
-                "Unable to retrieve admin attendance at this time. Please try again later.",
-                ephemeral=True,
+class CalendarView(OwnedView):
+    """Range buttons (7 / 14 / 30 days) for /calendar."""
+
+    def __init__(self, user, speaker: dict, days: int):
+        super().__init__(user.id)
+        self.user = user
+        self.speaker = speaker
+        self.days = days
+        for option in (7, 14, 30):
+            button = discord.ui.Button(
+                label=f"{option} days",
+                style=discord.ButtonStyle.primary if option == days else discord.ButtonStyle.secondary,
+                disabled=(option == days),
             )
-            return
+            button.callback = self._make_callback(option)
+            self.add_item(button)
+        self.add_item(discord.ui.Button(label="Manage calendar", url=STUDENT_LOGIN_URL))
 
-        if not attendance_list:
-            await ctx.send("No attendance record found for this admin account.", ephemeral=True)
-            return
+    def _make_callback(self, days: int):
+        async def callback(interaction: discord.Interaction):
+            await interaction.response.defer()
+            try:
+                embed = await build_calendar_embed(self.user, self.speaker, days)
+            except Exception as e:
+                await interaction.followup.send(embed=error_embed(describe_error(e)), ephemeral=True)
+                return
+            new_view = CalendarView(self.user, self.speaker, days)
+            new_view.sent_message = self.sent_message
+            self.stop()
+            await interaction.edit_original_response(embed=embed, view=new_view)
+        return callback
 
-        embed = discord.Embed(
-            title=f"Attendance for {admin.get('full_name') or ctx.author.display_name}",
-            color=discord.Color.blue(),
-        )
+@bot.hybrid_command(name="calendar", description="See your personal calendar for the coming days.")
+@app_commands.describe(days="How many days ahead to show (1-90, default 14).")
+async def calendar_command(ctx: commands.Context, days: int = 14):
+    await ctx.defer(ephemeral=True)
 
-        if len(attendance_list) > 5:
-            isMoreThanFive = True
-            embed.add_field(
-                name="Note",
-                value=f"Showing the 5 most recent attendance records out of {len(attendance_list)} total.",
-                inline=False,
-            )
-            attendance_list = sorted(attendance_list, key=lambda x: x.get("session_date", ""), reverse=True)[:5]
-
-        embed.add_field(
-            name=f"Attendance ({len(attendance_list)})",
-            value=build_attendance_value(attendance_list),
-            inline=False,
-        )
-
-        if isMoreThanFive:
-            embed.add_field(
-                name="Full History",
-                value="[Log in to the website](http://hainu.fr/englishspeakers/student/login.php) to view your complete attendance history.",
-                inline=False,
-            )
-
-        embed.set_footer(text="English Speakers Association")
-
-        # This send was missing: without it the deferred response never completes.
-        await ctx.send(embed=embed, ephemeral=True)
-        return
-
-    # ----- Speaker path -----
-    speaker_id = matched_speaker.get("id") or matched_speaker.get("member_id")
-    if not speaker_id:
-        await ctx.send("Invalid speaker account data (missing ID).", ephemeral=True)
-        return
-
-    # Authenticated request (with token refresh on 401)
     try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as client:
-            response = None
-            for attempt in range(2):
-                headers = await auth_headers(force_refresh=(attempt == 1))
-                response = await client.get(
-                    API_URL,
-                    params={"resource": "speakers", "id": speaker_id},
-                    headers=headers,
+        account = await resolve_account(ctx.author)
+    except Exception as e:
+        await fail(ctx, describe_error(e))
+        return
+    if not account or account[0] != "Speaker":
+        await fail(ctx, "This command is for speakers: no speaker account is linked to your Discord username.", "Account not linked")
+        return
+
+    days = max(1, min(90, days))
+    try:
+        embed = await build_calendar_embed(ctx.author, account[1], days)
+    except Exception as e:
+        await fail(ctx, describe_error(e))
+        return
+    await reply(ctx, embed, CalendarView(ctx.author, account[1], days))
+
+def sessions_loader(user):
+    async def load():
+        data = await api_request("GET", {"resource": "sessions"})
+
+        today = datetime.now(PARIS).date()
+        upcoming, past = [], []
+        for session in data.get("sessions", []):
+            parsed = parse_api_datetime(session.get("session_date"))
+            if not parsed:
+                continue
+            (upcoming if parsed.date() >= today else past).append((parsed, session))
+
+        upcoming.sort(key=lambda item: item[0])
+        past.sort(key=lambda item: item[0], reverse=True)
+        upcoming = upcoming[:3]
+        past = past[:3]
+
+        embed = base_embed("Sessions", user=user)
+        if not upcoming and not past:
+            embed.description = "No sessions found."
+            return embed
+
+        if upcoming:
+            embed.add_field(
+                name="Next sessions",
+                value="\n".join(f"{discord_ts(dt, 'D')} ({discord_ts(dt, 'R')})" for dt, _ in upcoming),
+                inline=False,
+            )
+
+            # Events linked to the very next session (best effort)
+            next_session = upcoming[0][1]
+            try:
+                linked = await api_request(
+                    "GET", {"resource": "sessions", "id": next_session.get("id"), "action": "events"}
                 )
-                if response.status_code != 401:
-                    break
-            response.raise_for_status()
-            data = response.json()
-    except (httpx.HTTPError, ValueError, HTTPException):
-        await ctx.send(
-            "Unable to retrieve attendance details at this time. Please try again later.",
-            ephemeral=True,
-        )
+                event_lines = []
+                for ev in linked.get("events", [])[:5]:
+                    cancelled = to_number(ev.get("cancelled"), 0)
+                    name = truncate(ev.get("event_name"), 60)
+                    location = f" ({truncate(ev.get('event_location'), 40)})" if ev.get("event_location") else ""
+                    event_lines.append(f"~~{name}{location}~~ (cancelled)" if cancelled else f"{name}{location}")
+                if event_lines:
+                    embed.add_field(name="Linked to the next session", value="\n".join(event_lines), inline=False)
+            except Exception as e:
+                print(f"[sessions] linked events lookup failed: {e}")
+
+        if past:
+            embed.add_field(
+                name="Latest sessions",
+                value="\n".join(discord_ts(dt, "D") for dt, _ in past),
+                inline=False,
+            )
+        return embed
+    return load
+
+@bot.hybrid_command(name="sessions", description="See the next and the latest association sessions.")
+async def sessions_command(ctx: commands.Context):
+    await ctx.defer(ephemeral=True)
+    await send_refreshable(ctx, sessions_loader(ctx.author))
+
+def open_loader(user, speaker: dict):
+    async def load():
+        data = await api_request("GET", {"resource": "open"})
+
+        speaker_class = (speaker.get("class") or "").strip().lower()
+        now = datetime.now(PARIS)
+        embed = base_embed("Submission Windows (OPEN)", user=user)
+        count = 0
+
+        for item in data.get("open", []):
+            if speaker_class and (item.get("classe") or "").strip().lower() != speaker_class:
+                continue
+
+            opening = parse_api_datetime(item.get("date_ouverture"))
+            closing = parse_api_datetime(item.get("date_fermeture"))
+            if closing and closing < now:
+                continue  # already closed
+
+            if opening and closing and opening <= now <= closing:
+                status = f"Open now, closes {discord_ts(closing, 'R')} ({discord_ts(closing, 'f')})"
+            elif opening and opening > now:
+                status = f"Opens {discord_ts(opening, 'R')} ({discord_ts(opening, 'f')})"
+            else:
+                status = "Dates unavailable"
+
+            embed.add_field(
+                name=truncate(item.get("rendu") or "Submission", 250),
+                value=f"{item.get('classe') or 'N/A'}  |  {item.get('regime') or 'N/A'}\n{status}",
+                inline=False,
+            )
+            count += 1
+            if count >= 10:
+                break
+
+        if count == 0:
+            embed.description = "No open or upcoming submission windows for your class right now."
+        return embed
+    return load
+
+@bot.hybrid_command(name="open", description="See the submission windows (OPEN) available for your class.")
+async def open_command(ctx: commands.Context):
+    await ctx.defer(ephemeral=True)
+
+    try:
+        account = await resolve_account(ctx.author)
+    except Exception as e:
+        await fail(ctx, describe_error(e))
+        return
+    if not account or account[0] != "Speaker":
+        await fail(ctx, "This command is for speakers: no speaker account is linked to your Discord username.", "Account not linked")
         return
 
-    if not data.get("success") or not data.get("speaker"):
-        await ctx.send("No attendance record found for this ID.", ephemeral=True)
-        return
-
-    speaker = data["speaker"]
-    attendance_list = speaker.get("attendance") or []
-
-    admin = await find_admin_by_discord(ctx.author)
-    full_name = (
-        admin.get("full_name")
-        or " ".join(filter(None, [admin.get("first_name"), admin.get("last_name")]))
-            or admin.get("username")
-            or ctx.author.display_name
-        )
-
-    embed = discord.Embed(
-        title=f"Attendance for {full_name}",
-        color=discord.Color.blue(),
-    )
-    embed.add_field(name="Class", value=speaker.get("class") or "N/A", inline=True)
-    embed.add_field(name="Points", value=str(speaker.get("points", 0)), inline=True)
-    embed.add_field(
-        name=f"Attendance ({len(attendance_list)})",
-        value=build_attendance_value(attendance_list),
-        inline=False,
-    )
-
-    embed.set_footer(text="English Speakers Association")
-    await ctx.send(embed=embed, ephemeral=True)
+    await send_refreshable(ctx, open_loader(ctx.author, account[1]))
 
 @bot.hybrid_command(name="events", description="Display upcoming events from the website's event calendar.")
 async def events(ctx: commands.Context):
     await ctx.defer(ephemeral=True)
 
     try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as client:
-            headers = await auth_headers()
-            response = await client.get(
-                API_URL,
-                params={"resource": "events"},
-                headers=headers,
-            )
-            response.raise_for_status()
-            data = response.json()
-    except (httpx.HTTPError, ValueError, HTTPException):
-        await ctx.send(
-            "Unable to retrieve events at this time. Please try again later.",
-            ephemeral=True,
-        )
+        data = await api_request("GET", {"resource": "events"})
+    except Exception as e:
+        await fail(ctx, describe_error(e))
         return
 
-    events_list = data.get("events", [])
-    if not events_list:
-        await ctx.send("No upcoming events found.", ephemeral=True)
-        return
-
-    embed = discord.Embed(
-        title="Upcoming Events",
-        color=discord.Color.blue(),
-    )
-
-    today = datetime.now().date()
-    shown = 0
-
-    for event in events_list:
-        if shown >= 10:  # Limit to 10 events
-            break
-
-        name = event.get("event_name") or "Unnamed Event"
+    today = datetime.now(PARIS).date()
+    upcoming = []
+    for event in data.get("events", []):
         raw_date = event.get("event_date") or ""
-        description = event.get("description") or "No description available."
+        parsed = parse_api_datetime(raw_date)
+        if parsed and parsed.date() < today:
+            continue  # skip past events
+        upcoming.append((parsed, event))
 
-        if not description.strip():
-            description = "No description available."
-        if len(description) > 1024:
-            description = description[:1021] + "..."
+    # Soonest first; events with an unreadable date go last
+    upcoming.sort(key=lambda item: (item[0] is None, item[0] or datetime.max.replace(tzinfo=PARIS)))
+    upcoming = upcoming[:50]
 
-        # Format date as "DD/MM/YYYY" and keep only events today or in the future
-        display_date = raw_date or "Unknown Date"
-        try:
-            parsed = datetime.strptime(raw_date, "%Y-%m-%d")
-            if parsed.date() < today:
-                continue  # Skip past events
-            display_date = parsed.strftime("%d/%m/%Y")
-        except (ValueError, TypeError):
-            pass  # Unparseable date: include the event anyway
-
-        field_name = f"{name} - {display_date}"
-        if len(field_name) > 256:
-            field_name = field_name[:253] + "..."
-
-        embed.add_field(name=field_name, value=description, inline=False)
-        shown += 1
-
-    if shown == 0:
-        await ctx.send("No upcoming events found.", ephemeral=True)
+    if not upcoming:
+        await fail(ctx, "No upcoming events found.", "Nothing to show")
         return
 
-    embed.set_footer(text="English Speakers Association")
-    await ctx.send(embed=embed, ephemeral=True)
+    total_pages = max(1, -(-len(upcoming) // EVENTS_PAGE_SIZE))
 
-@bot.hybrid_command(name="me", description="Get all available information about your English Speakers account.")
-async def me(ctx: commands.Context):
+    async def load(page: int):
+        start = (page - 1) * EVENTS_PAGE_SIZE
+        embed = base_embed("Upcoming Events", user=ctx.author)
+        for parsed, event in upcoming[start:start + EVENTS_PAGE_SIZE]:
+            when = discord_ts(parsed, "D") if parsed else (event.get("event_date") or "Unknown date")
+            description = (event.get("description") or "").strip() or "No description available."
+            embed.add_field(
+                name=truncate(event.get("event_name") or "Unnamed event", 250),
+                value=f"{when}\n{truncate(description, 600)}",
+                inline=False,
+            )
+        return embed, total_pages
+
+    embed, _ = await load(1)
+    await reply(ctx, embed, make_paged_view(ctx.author.id, load, total_pages))
+
+# ---------- Bot Commands: community and resources ----------
+
+def leaderboard_loader(user):
+    async def load(page: int):
+        data = await api_request(
+            "GET",
+            {"resource": "leaderboard", "page": page, "limit": LEADERBOARD_PAGE_SIZE},
+        )
+        pagination = data.get("pagination") or {}
+        total_pages = int(to_number(pagination.get("total_pages"), 1) or 1)
+
+        lines = []
+        for row in data.get("leaderboard", []):
+            rank = to_number(row.get("ranking"), 0)
+            name = truncate(row.get("full_name") or "Anonymous", 40)
+            class_name = f" ({row['class']})" if row.get("class") else ""
+            lines.append(f"`{rank:>2}.`  {name}{class_name}  -  **{to_number(row.get('points'), 0)}** pts")
+
+        embed = base_embed(
+            "Leaderboard",
+            "\n".join(lines) or "Nobody is on the leaderboard yet.",
+            user=user,
+        )
+        embed.add_field(
+            name="Appear on the leaderboard",
+            value="Leaderboard visibility is managed on the student portal. Only speakers who opted in are listed.",
+            inline=False,
+        )
+        return embed, total_pages
+    return load
+
+@bot.hybrid_command(name="leaderboard", description="See the top speakers (only those who opted in appear).")
+async def leaderboard(ctx: commands.Context):
+    await ctx.defer(ephemeral=True)
+
+    loader = leaderboard_loader(ctx.author)
+    try:
+        embed, total_pages = await loader(1)
+    except Exception as e:
+        await fail(ctx, describe_error(e))
+        return
+
+    view = make_paged_view(
+        ctx.author.id,
+        loader,
+        total_pages,
+        links=[("Full leaderboard", LEADERBOARD_URL), ("Student portal", STUDENT_LOGIN_URL)],
+    )
+    await reply(ctx, embed, view)
+
+@bot.hybrid_command(name="app", description="See the latest version of the Android app.")
+async def app_release(ctx: commands.Context):
     await ctx.defer(ephemeral=True)
 
     try:
-        speakers = await fetch_speakers()
+        data = await api_request("GET", {"resource": "releases", "id": "latest"})
+    except HTTPException as e:
+        if e.status_code == 404:
+            await fail(ctx, "No published release found yet.", "Nothing to show")
+        else:
+            await fail(ctx, str(e.detail))
+        return
     except Exception as e:
-        await ctx.send(f"Error fetching speaker records: {e}", ephemeral=True)
+        await fail(ctx, describe_error(e))
         return
 
-    matched = find_speaker_by_discord(speakers, ctx.author)
-    account_type = "Speaker"
-
-    # Not a speaker -> check whether this Discord account belongs to an admin
-    if not matched:
-        try:
-            admin = await find_admin_by_discord(ctx.author)
-        except Exception as e:
-            print(f"[me] admin lookup failed: {e}")
-            admin = None
-
-        if admin:
-            matched = admin
-            account_type = "Admin"
-
-    if not matched:
-        await ctx.send(
-            "No account is linked to your Discord username.",
-            ephemeral=True,
-        )
-        return
-
-    full_name = (
-        matched.get("full_name")
-        or " ".join(filter(None, [matched.get("first_name"), matched.get("last_name")]))
-        or matched.get("username")
-        or ctx.author.display_name
+    release = data.get("release") or {}
+    version = release.get("version_name") or "?"
+    embed = base_embed(
+        truncate(release.get("title") or f"English Speakers app v{version}", 250),
+        truncate(release.get("summary"), 1000) or None,
+        user=ctx.author,
     )
-    points = matched.get("points")
+    embed.add_field(name="Version", value=str(version), inline=True)
+    if release.get("min_android"):
+        embed.add_field(name="Min. Android", value=str(release["min_android"]), inline=True)
+    size = to_number(release.get("file_size"), None)
+    if size:
+        embed.add_field(name="Size", value=f"{size / (1024 * 1024):.1f} MB", inline=True)
+    published = parse_api_datetime(release.get("published_at"))
+    if published:
+        embed.add_field(name="Published", value=discord_ts(published, "D"), inline=True)
+    if to_number(release.get("mandatory"), 0):
+        embed.add_field(name="Update", value="Mandatory", inline=True)
+    if release.get("changelog"):
+        embed.add_field(name="Changelog", value=truncate(release["changelog"], 1000), inline=False)
 
-    embed = discord.Embed(
-        title=f"Account Information for {full_name}",
-        color=discord.Color.blue(),
-    )
-    embed.add_field(name="Account Type", value=account_type, inline=True)
-    embed.add_field(name="Member ID", value=str(matched.get("id") or matched.get("member_id")), inline=True)
-    embed.add_field(name="First Name", value=matched.get("first_name") or "N/A", inline=True)
-    embed.add_field(name="Last Name", value=matched.get("last_name") or "N/A", inline=True)
-    embed.add_field(name="Full Name", value=full_name, inline=True)
-    embed.add_field(name="Unique Name", value=matched.get("unique_name") or matched.get("username") or "N/A", inline=True)
-    embed.add_field(name="Class", value=matched.get("class") or "N/A", inline=True)
+    await reply(ctx, embed, link_view(("Download the app", DOWNLOAD_URL)))
 
-    max_points = 9
-    try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as client:
-            max_points = to_number(await fetch_variable(client, "max_points"), 9)
-    except Exception as e:
-        print(f"[me] max_points lookup failed: {e}")
-
-    points_number = to_number(points, None)
-    if points_number is None:
-        display_points = "N/A"
-    else:
-        cap = max_points + 3 if account_type == "Admin" else max_points
-        if account_type == "Admin":
-            points_number = points_number + 3  # Admins can have up to 3 extra points
-        display_points = f"{min(points_number, cap)} / {cap}"
-
-    embed.add_field(name="Points", value=display_points, inline=True)
-    embed.add_field(name="Discord Username", value=matched.get("discord_username") or "Not Linked", inline=True)
-    embed.add_field(
-        name="Login to the website",
-        value="[Click here to log in](http://hainu.fr/englishspeakers/student/login.php) to view attendance and achievements! (Alternatively, you can use the `/attendance` command.)",
-        inline=False,
-    )
-
-    await ctx.send(embed=embed, ephemeral=True)
+class DetailsView(OwnedView):
+    @discord.ui.button(label="My points", style=discord.ButtonStyle.primary)
+    async def my_points_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await send_account_followup(interaction, build_points_embed)
 
 @bot.hybrid_command(name="details", description="Get details about points.")
 async def details(ctx: commands.Context):
@@ -1105,33 +1636,177 @@ async def details(ctx: commands.Context):
     except Exception as e:
         print(f"[details] variable lookup failed: {e}")
 
-    embed = discord.Embed(
-        title="Points Details",
-        color=discord.Color.blue(),
+    embed = base_embed(
+        "Points Details",
+        "How points work in the association.",
+        user=ctx.author,
     )
-    embed.add_field(name="Maximum Points", value=str(max_points), inline=True)
-    embed.add_field(name="Points per Session", value=str(pts_per_session), inline=True)
-    embed.set_footer(text="English Speakers Association")
+    embed.add_field(name="Maximum points", value=str(max_points), inline=True)
+    embed.add_field(name="Points per session", value=str(pts_per_session), inline=True)
 
-    await ctx.send(embed=embed, ephemeral=True)
+    await reply(ctx, embed, DetailsView(ctx.author.id))
+
+INFO_GROUPS = [
+    (
+        "Association",
+        [
+            ("About Us", "https://hainu.fr/englishspeakers/public/about.php"),
+            ("Events / Blog", "https://hainu.fr/englishspeakers/public/blog.php"),
+            ("Points Leaderboard", LEADERBOARD_URL),
+            ("Contact", "https://hainu.fr/englishspeakers/public/contact.php"),
+        ],
+    ),
+    (
+        "Students",
+        [
+            ("Student Login", STUDENT_LOGIN_URL),
+            ("App Download", DOWNLOAD_URL),
+            ("MyGES (School Portal)", "https://myges.fr"),
+        ],
+    ),
+    (
+        "Community and legal",
+        [
+            ("Discord Community", "https://discord.gg/7MWxC8azvM"),
+            ("Terms of Service", TOS_URL),
+            ("Privacy Policy", PRIVACY_URL),
+        ],
+    ),
+]
+
+@bot.hybrid_command(name="info", description="Get helpful links and portal resources.")
+async def info(ctx: commands.Context):
+    embed = base_embed("Useful Links and Resources", "Everything you need, in one place.")
+    for group, links in INFO_GROUPS:
+        embed.add_field(
+            name=group,
+            value="\n".join(f"[{label}]({url})" for label, url in links),
+            inline=False,
+        )
+
+    view = link_view(
+        ("Student portal", STUDENT_LOGIN_URL),
+        ("Download the app", DOWNLOAD_URL),
+        ("Leaderboard", LEADERBOARD_URL),
+        ("Discord community", "https://discord.gg/7MWxC8azvM"),
+    )
+    await reply(ctx, embed, view, ephemeral=False)
+
+# ---------- Help ----------
+
+HELP_SECTIONS = {
+    "account": (
+        "Account",
+        [
+            ("/me", "All the info about your account"),
+            ("/points", "Your points balance"),
+            ("/history", "Your point changes and why"),
+            ("/attendance", "Your attendance record"),
+            ("/change_password", "Change your password"),
+            ("/pdf", "Export your member report as a PDF"),
+            ("/rgpd", "Data privacy and your rights (GDPR)"),
+        ],
+    ),
+    "schedule": (
+        "Schedule and sessions",
+        [
+            ("/sessions", "Next and latest sessions"),
+            ("/events", "Upcoming association events"),
+            ("/calendar", "Your personal calendar"),
+            ("/open", "Submission windows open for your class"),
+            ("/goals", "Your goals and progress"),
+        ],
+    ),
+    "community": (
+        "Community and resources",
+        [
+            ("/leaderboard", "Top speakers (opt-in only)"),
+            ("/app", "Latest Android app release"),
+            ("/details", "Maximum points and points per session"),
+            ("/info", "Official links and portals"),
+            ("/help", "This menu"),
+        ],
+    ),
+}
+
+HELP_TABS = [("overview", "Overview")] + [(key, value[0]) for key, value in HELP_SECTIONS.items()]
+
+def build_help_embed(key: str) -> discord.Embed:
+    if key == "overview":
+        embed = base_embed(
+            "Help",
+            "Pick a category with the buttons below. Most replies are only visible to you.",
+        )
+        for section_key, (title, items) in HELP_SECTIONS.items():
+            embed.add_field(name=title, value=" ".join(f"`{cmd}`" for cmd, _ in items), inline=False)
+        return embed
+
+    title, items = HELP_SECTIONS[key]
+    return base_embed(title, "\n".join(f"`{cmd}`  {desc}" for cmd, desc in items))
+
+class HelpView(OwnedView):
+    def __init__(self, owner_id: int, current: str = "overview"):
+        super().__init__(owner_id, timeout=300)
+        self.current = current
+        for key, label in HELP_TABS:
+            button = discord.ui.Button(
+                label=label,
+                style=discord.ButtonStyle.primary if key == current else discord.ButtonStyle.secondary,
+                disabled=(key == current),
+            )
+            button.callback = self._make_callback(key)
+            self.add_item(button)
+
+    def _make_callback(self, key: str):
+        async def callback(interaction: discord.Interaction):
+            new_view = HelpView(self.owner_id, key)
+            new_view.sent_message = self.sent_message
+            self.stop()
+            await interaction.response.edit_message(embed=build_help_embed(key), view=new_view)
+        return callback
+
+@bot.hybrid_command(name="help", description="Display all available bot commands.")
+async def help_command(ctx: commands.Context):
+    await reply(ctx, build_help_embed("overview"), HelpView(ctx.author.id), ephemeral=False)
+
+# ---------- GDPR ----------
+
+class RgpdView(OwnedView):
+    def __init__(self, owner_id: int):
+        super().__init__(owner_id)
+        self.add_item(discord.ui.Button(label="Privacy Policy", url=PRIVACY_URL))
+        self.add_item(discord.ui.Button(label="Terms of Service", url=TOS_URL))
+
+    @discord.ui.button(label="View my data", style=discord.ButtonStyle.primary)
+    async def my_data_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await send_account_followup(interaction, build_me_embed)
 
 @bot.hybrid_command(name="rgpd", description="Get information about your data privacy and rights under GDPR.")
 async def rgpd(ctx: commands.Context):
     await ctx.defer(ephemeral=True)
 
-    embed = discord.Embed(
-        title="Data Privacy & GDPR Information",
-        description=(
+    embed = base_embed(
+        "Data Privacy and GDPR",
+        (
             "We respect your privacy and comply with the General Data Protection Regulation (GDPR). "
-            "You have the right to access, rectify, or request the deletion of your personal data. "
-            "Some data is necessary for account management and cannot be deleted if it affects your account functionality, except if you wish to delete your account entirely, meaning any points, attendance, and achievements will be permanently removed.\n"
-            "For more information, please visit our [Privacy Policy](https://hainu.fr/englishspeakers/legal/privacy.php) and [Terms of Service](https://hainu.fr/englishspeakers/legal/tos.php). "
-            "If you wish to see what data we have on you, you can use the `/me` command to view your account information."
+            "You have the right to access, rectify, or request the deletion of your personal data."
         ),
-        color=discord.Color.blue(),
+        user=ctx.author,
     )
-
-    await ctx.send(embed=embed, ephemeral=True)
+    embed.add_field(
+        name="Account deletion",
+        value=(
+            "Some data is necessary for account management and cannot be deleted if it affects your account functionality. "
+            "If you wish to delete your account entirely, any points, attendance, and achievements will be permanently removed."
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name="See your data",
+        value="Use the button below or the `/me` command to view the information we hold on you.",
+        inline=False,
+    )
+    await reply(ctx, embed, RgpdView(ctx.author.id))
 
 # ---------- Error Handlers (prevent "thinking..." forever) ----------
 
@@ -1140,14 +1815,18 @@ async def on_command_error(ctx: commands.Context, error: commands.CommandError):
     if isinstance(error, commands.CommandNotFound):
         return
 
+    if isinstance(error, (commands.BadArgument, commands.MissingRequiredArgument)):
+        try:
+            await fail(ctx, "Invalid or missing argument. Use the slash command to see what each option expects.", "Invalid argument")
+        except Exception:
+            pass
+        return
+
     original = getattr(error, "original", error)
     print(f"[command error] /{getattr(ctx.command, 'name', '?')}: {original!r}")
 
     try:
-        await ctx.send(
-            "Something went wrong while running this command. Please try again later.",
-            ephemeral=True,
-        )
+        await fail(ctx, "Something went wrong while running this command. Please try again later.")
     except Exception as send_error:
         print(f"[command error] could not notify user: {send_error!r}")
 
@@ -1156,12 +1835,12 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
     original = getattr(error, "original", error)
     print(f"[app command error] {original!r}")
 
-    message = "Something went wrong while running this command. Please try again later."
+    embed = error_embed("Something went wrong while running this command. Please try again later.")
     try:
         if interaction.response.is_done():
-            await interaction.followup.send(message, ephemeral=True)
+            await interaction.followup.send(embed=embed, ephemeral=True)
         else:
-            await interaction.response.send_message(message, ephemeral=True)
+            await interaction.response.send_message(embed=embed, ephemeral=True)
     except Exception as send_error:
         print(f"[app command error] could not notify user: {send_error!r}")
 
