@@ -2,6 +2,7 @@ import io
 import os
 import asyncio
 import secrets
+import traceback
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 from contextlib import asynccontextmanager
@@ -645,6 +646,19 @@ class OwnedView(discord.ui.View):
             return False
         return True
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception, item) -> None:
+        # discord.py swallows view errors silently, which shows up as "didn't respond in time".
+        print(f"[view error] {type(self).__name__}: {error!r}")
+        traceback.print_exception(type(error), error, error.__traceback__)
+        embed = error_embed("That button failed. Please run the command again.")
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(embed=embed, ephemeral=True)
+            else:
+                await interaction.response.send_message(embed=embed, ephemeral=True)
+        except Exception:
+            pass
+
     async def on_timeout(self):
         for child in self.children:
             if isinstance(child, discord.ui.Button) and child.url:
@@ -865,6 +879,7 @@ async def build_me_embed(user, account_type: str, record: dict) -> discord.Embed
     embed.add_field(name="Unique name", value=record.get("unique_name") or record.get("username") or "N/A", inline=True)
     embed.add_field(name="Points", value=display_points, inline=True)
     embed.add_field(name="Discord username", value=record.get("discord_username") or "Not linked", inline=True)
+    embed.add_field(name="", value=" ", inline=True)  # empty field for spacing
     return embed
 
 class AccountView(OwnedView):
@@ -1324,15 +1339,20 @@ class CalendarView(OwnedView):
         self.user = user
         self.speaker = speaker
         self.days = days
+        self.range_buttons = {}
         for option in (7, 14, 30):
-            button = discord.ui.Button(
-                label=f"{option} days",
-                style=discord.ButtonStyle.primary if option == days else discord.ButtonStyle.secondary,
-                disabled=(option == days),
-            )
+            button = discord.ui.Button(label=f"{option} days")
             button.callback = self._make_callback(option)
+            self.range_buttons[option] = button
             self.add_item(button)
         self.add_item(discord.ui.Button(label="Manage calendar", url=STUDENT_LOGIN_URL))
+        self._sync()
+
+    def _sync(self):
+        for option, button in self.range_buttons.items():
+            selected = option == self.days
+            button.style = discord.ButtonStyle.primary if selected else discord.ButtonStyle.secondary
+            button.disabled = selected
 
     def _make_callback(self, days: int):
         async def callback(interaction: discord.Interaction):
@@ -1342,10 +1362,9 @@ class CalendarView(OwnedView):
             except Exception as e:
                 await interaction.followup.send(embed=error_embed(describe_error(e)), ephemeral=True)
                 return
-            new_view = CalendarView(self.user, self.speaker, days)
-            new_view.sent_message = self.sent_message
-            self.stop()
-            await interaction.edit_original_response(embed=embed, view=new_view)
+            self.days = days
+            self._sync()
+            await interaction.edit_original_response(embed=embed, view=self)
         return callback
 
 @bot.hybrid_command(name="calendar", description="See your personal calendar for the coming days.")
@@ -1748,21 +1767,25 @@ class HelpView(OwnedView):
     def __init__(self, owner_id: int, current: str = "overview"):
         super().__init__(owner_id, timeout=300)
         self.current = current
+        self.tab_buttons = {}
         for key, label in HELP_TABS:
-            button = discord.ui.Button(
-                label=label,
-                style=discord.ButtonStyle.primary if key == current else discord.ButtonStyle.secondary,
-                disabled=(key == current),
-            )
+            button = discord.ui.Button(label=label)
             button.callback = self._make_callback(key)
+            self.tab_buttons[key] = button
             self.add_item(button)
+        self._sync()
+
+    def _sync(self):
+        for key, button in self.tab_buttons.items():
+            selected = key == self.current
+            button.style = discord.ButtonStyle.primary if selected else discord.ButtonStyle.secondary
+            button.disabled = selected
 
     def _make_callback(self, key: str):
         async def callback(interaction: discord.Interaction):
-            new_view = HelpView(self.owner_id, key)
-            new_view.sent_message = self.sent_message
-            self.stop()
-            await interaction.response.edit_message(embed=build_help_embed(key), view=new_view)
+            self.current = key
+            self._sync()
+            await interaction.response.edit_message(embed=build_help_embed(key), view=self)
         return callback
 
 @bot.hybrid_command(name="help", description="Display all available bot commands.")
