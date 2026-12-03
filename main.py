@@ -435,39 +435,52 @@ async def resolve_channel(channel_id: str):
         raise HTTPException(status_code=400, detail="Channel cannot receive messages.")
     return channel
 
+# Limits how many Chromium instances run at the same time (RAM friendly).
+PDF_SEMAPHORE = asyncio.Semaphore(2)
+
 async def _post_form_and_print_pdf(export_url: str, fields: dict) -> bytes:
     """Opens the export page, POSTs `fields` through a generated form and prints
     the result to PDF. Values are passed to the browser as arguments (not pasted
     into the JS), so quotes in a password can't break it."""
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True)
+    async with PDF_SEMAPHORE, async_playwright() as p:
+        browser = await p.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-dev-shm-usage"],
+        )
         try:
-            context = await browser.new_context()
-            page = await context.new_page()
+            page = await browser.new_page()
+            page.set_default_timeout(30_000)
 
-            await page.goto(export_url)
+            await page.goto(export_url, wait_until="domcontentloaded")
 
-            await page.evaluate(
-                """([action, fields]) => {
-                    const form = document.createElement('form');
-                    form.method = 'POST';
-                    form.action = action;
+            # Wait for the navigation triggered by the form submit
+            async with page.expect_navigation(wait_until="load"):
+                await page.evaluate(
+                    """([action, fields]) => {
+                        const form = document.createElement('form');
+                        form.method = 'POST';
+                        form.action = action;
 
-                    for (const [key, value] of Object.entries(fields)) {
-                        const input = document.createElement('input');
-                        input.type = 'hidden';
-                        input.name = key;
-                        input.value = value;
-                        form.appendChild(input);
-                    }
+                        for (const [key, value] of Object.entries(fields)) {
+                            const input = document.createElement('input');
+                            input.type = 'hidden';
+                            input.name = key;
+                            input.value = value;
+                            form.appendChild(input);
+                        }
 
-                    document.body.appendChild(form);
-                    form.submit();
-                }""",
-                [export_url, fields],
-            )
+                        document.body.appendChild(form);
+                        form.submit();
+                    }""",
+                    [export_url, fields],
+                )
 
-            await page.wait_for_load_state("networkidle")
+            # Let images / CSS finish, without blocking if the network never settles
+            try:
+                await page.wait_for_load_state("networkidle", timeout=8_000)
+            except Exception:
+                pass
+
             return await page.pdf(format="A4", print_background=True)
         finally:
             await browser.close()
@@ -925,100 +938,73 @@ async def send_account_followup(interaction: discord.Interaction, builder):
     view.sent_message = await interaction.followup.send(embed=embed, view=view, ephemeral=True, wait=True)
 
 # ---------- Modals ----------
+# IMPORTANT: a modal must be the FIRST response to the interaction (Discord's 3 s limit),
+# so the slash commands below open the modal immediately, with no network call before it.
+# The account lookup happens in on_submit, after a defer().
 
-class PDFAuthModal(discord.ui.Modal, title="Export Member PDF"):
-    unique_name = discord.ui.TextInput(
-        label="Unique Name",
-        placeholder="Enter your unique name...",
-        required=True
+class PDFAuthModal(discord.ui.Modal, title="Export PDF"):
+    identifier = discord.ui.TextInput(
+        label="Unique name (speaker) or email (admin)",
+        placeholder="Enter your unique name or admin email...",
+        required=True,
     )
     password = discord.ui.TextInput(
         label="Password",
         style=discord.TextStyle.short,
         placeholder="Enter your password...",
-        required=True
+        required=True,
     )
-
-    def __init__(self, member_id: str):
-        super().__init__()
-        self.member_id = member_id
 
     async def on_submit(self, interaction: discord.Interaction):
-        # Loading message (ephemeral), replaced by the PDF afterwards
-        await interaction.response.send_message(
-            "Generating your PDF report, please wait...",
-            ephemeral=True
-        )
+        # Immediate acknowledgement: we then have 15 minutes to send the PDF
+        await interaction.response.defer(ephemeral=True, thinking=True)
 
         try:
-            pdf_bytes = await generate_member_pdf(
-                member_id=self.member_id,
-                unique_name=self.unique_name.value,
-                password=self.password.value
-            )
+            account = await resolve_account(interaction.user)
+            if not account:
+                raise HTTPException(
+                    status_code=404,
+                    detail="No account is linked to your Discord account.",
+                )
+            account_type, record = account
+            member_id = speaker_id_of(record)
+            identifier = self.identifier.value.strip()
 
-            file = discord.File(
-                fp=io.BytesIO(pdf_bytes),
-                filename=f"member_report_{self.member_id}.pdf"
-            )
-
-            await interaction.edit_original_response(
-                content="Here is your exported PDF report:",
-                attachments=[file]
-            )
+            if account_type == "Speaker":
+                pdf_bytes = await generate_member_pdf(member_id, identifier, self.password.value)
+                filename = f"member_report_{member_id}.pdf"
+            else:
+                pdf_bytes = await generate_admin_member_pdf(
+                    member_id,
+                    record.get("unique_name") or "",
+                    identifier,
+                    self.password.value,
+                )
+                filename = f"admin_report_{member_id}.pdf"
         except Exception as e:
-            await interaction.edit_original_response(
-                content=f"Error generating PDF. Please check your credentials and try again.\nDetails: {str(e)}",
-                attachments=[]
+            await interaction.followup.send(
+                embed=error_embed(describe_error(e), "PDF export failed"),
+                ephemeral=True,
             )
+            return
 
-class AdminPDFAuthModal(discord.ui.Modal, title="Export Admin PDF"):
-    email = discord.ui.TextInput(
-        label="Email",
-        placeholder="Enter your admin email...",
-        required=True
-    )
-    password = discord.ui.TextInput(
-        label="Password",
-        style=discord.TextStyle.short,
-        placeholder="Enter your password...",
-        required=True
-    )
-
-    def __init__(self, member_id: str, admin_unique_name: str = ""):
-        super().__init__()
-        self.member_id = member_id
-        self.admin_unique_name = admin_unique_name
-
-    async def on_submit(self, interaction: discord.Interaction):
-        # Loading message (ephemeral), replaced by the PDF afterwards
-        await interaction.response.send_message(
-            "Generating your PDF report, please wait...",
-            ephemeral=True
+        await interaction.followup.send(
+            content="Here is your exported PDF report:",
+            file=discord.File(fp=io.BytesIO(pdf_bytes), filename=filename),
+            ephemeral=True,
         )
 
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        print(f"[pdf modal error] {error!r}")
+        traceback.print_exception(type(error), error, error.__traceback__)
+        embed = error_embed("Unexpected error while exporting the PDF. Please try again later.")
         try:
-            pdf_bytes = await generate_admin_member_pdf(
-                member_id=self.member_id,
-                admin_unique_name=self.admin_unique_name,
-                email=self.email.value.strip(),
-                password=self.password.value
-            )
-
-            file = discord.File(
-                fp=io.BytesIO(pdf_bytes),
-                filename=f"admin_report_{self.member_id}.pdf"
-            )
-
-            await interaction.edit_original_response(
-                content="Here is your exported PDF report:",
-                attachments=[file]
-            )
-        except Exception as e:
-            await interaction.edit_original_response(
-                content=f"Error generating PDF. Please check your credentials and try again.\nDetails: {str(e)}",
-                attachments=[]
-            )
+            if interaction.response.is_done():
+                await interaction.followup.send(embed=embed, ephemeral=True)
+            else:
+                await interaction.response.send_message(embed=embed, ephemeral=True)
+        except Exception:
+            pass
 
 class ChangePasswordModal(discord.ui.Modal, title="Change Account Password"):
     old_password = discord.ui.TextInput(
@@ -1034,32 +1020,60 @@ class ChangePasswordModal(discord.ui.Modal, title="Change Account Password"):
         required=True
     )
 
-    def __init__(self, member_id: str):
-        super().__init__()
-        self.member_id = member_id
-
     async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+
         try:
-            success = await change_speaker_password(
+            account = await resolve_account(interaction.user)
+            if not account:
+                await interaction.followup.send(
+                    embed=error_embed(
+                        "No account is linked to your Discord username. Please ensure your Discord username is linked to your English Speakers account.",
+                        "Cannot change password",
+                    ),
+                    ephemeral=True,
+                )
+                return
+
+            account_type, record = account
+            if account_type != "Speaker":
+                await interaction.followup.send(
+                    embed=error_embed(
+                        "Admin accounts cannot change their password through this bot. Please use the website to manage your admin account.",
+                        "Cannot change password",
+                    ),
+                    ephemeral=True,
+                )
+                return
+
+            await change_speaker_password(
                 old_password=self.old_password.value,
                 new_password=self.new_password.value,
-                speaker_id=self.member_id
+                speaker_id=speaker_id_of(record),
             )
-            if success:
-                await interaction.response.send_message(
-                    embed=success_embed("Your password has been changed successfully.", "Password updated"),
-                    ephemeral=True
-                )
+        except Exception as e:
+            await interaction.followup.send(
+                embed=error_embed(describe_error(e), "Cannot change password"),
+                ephemeral=True,
+            )
+            return
+
+        await interaction.followup.send(
+            embed=success_embed("Your password has been changed successfully.", "Password updated"),
+            ephemeral=True,
+        )
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
+        print(f"[change password modal error] {error!r}")
+        traceback.print_exception(type(error), error, error.__traceback__)
+        embed = error_embed("Unexpected error while changing the password. Please try again later.")
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(embed=embed, ephemeral=True)
             else:
-                await interaction.response.send_message(
-                    embed=error_embed("Failed to change password. Please check your credentials and try again."),
-                    ephemeral=True
-                )
-        except HTTPException as e:
-            await interaction.response.send_message(
-                embed=error_embed(str(e.detail)),
-                ephemeral=True
-            )
+                await interaction.response.send_message(embed=embed, ephemeral=True)
+        except Exception:
+            pass
 
 # ---------- Bot Commands: account ----------
 
@@ -1184,66 +1198,13 @@ async def attendance(ctx: commands.Context):
 
 @bot.tree.command(name="change_password", description="Change your English Speakers account password.")
 async def change_password(interaction: discord.Interaction):
-    try:
-        speakers = await fetch_speakers()
-    except Exception as e:
-        await interaction.response.send_message(embed=error_embed(describe_error(e)), ephemeral=True)
-        return
-
-    matched_speaker = find_speaker_by_discord(speakers, interaction.user)
-
-    if not matched_speaker:
-        try:
-            admin = await find_admin_by_discord(interaction.user)
-        except Exception as e:
-            print(f"[change_password] admin lookup failed: {e}")
-            admin = None
-
-        if admin:
-            msg = "Admin accounts cannot change their password through this bot. Please use the website to manage your admin account."
-        else:
-            msg = "No account is linked to your Discord username. Please ensure your Discord username is linked to your English Speakers account."
-        await interaction.response.send_message(embed=error_embed(msg, "Cannot change password"), ephemeral=True)
-        return
-
-    speaker_id = str(matched_speaker.get("id") or matched_speaker.get("member_id"))
-    await interaction.response.send_modal(ChangePasswordModal(member_id=speaker_id))
+    # No network call before the modal: it must be the first response (< 3 s).
+    await interaction.response.send_modal(ChangePasswordModal())
 
 @bot.tree.command(name="pdf", description="Prompt for credentials and export your member PDF.")
 async def pdf_command(interaction: discord.Interaction):
-    try:
-        speakers = await fetch_speakers()
-    except Exception as e:
-        await interaction.response.send_message(embed=error_embed(describe_error(e)), ephemeral=True)
-        return
-
-    matched_speaker = find_speaker_by_discord(speakers, interaction.user)
-
-    if matched_speaker:
-        speaker_id = str(matched_speaker.get("id") or matched_speaker.get("member_id"))
-        await interaction.response.send_modal(PDFAuthModal(member_id=speaker_id))
-        return
-
-    # Not a speaker -> check whether this Discord account belongs to an admin
-    try:
-        admin = await find_admin_by_discord(interaction.user)
-    except Exception as e:
-        print(f"[pdf] admin lookup failed: {e}")
-        admin = None
-
-    if admin:
-        await interaction.response.send_modal(
-            AdminPDFAuthModal(
-                member_id=str(admin.get("id")),
-                admin_unique_name=admin.get("unique_name") or "",
-            )
-        )
-        return
-
-    await interaction.response.send_message(
-        embed=error_embed("No account is linked to your Discord account.", "Account not linked"),
-        ephemeral=True
-    )
+    # No network call before the modal: it must be the first response (< 3 s).
+    await interaction.response.send_modal(PDFAuthModal())
 
 # ---------- Bot Commands: goals, calendar, sessions, events, open ----------
 
